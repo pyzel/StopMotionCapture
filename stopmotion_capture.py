@@ -36,6 +36,148 @@ def current_time_str():
     return time.strftime("%Y%m%d_%H%M%S")
 
 
+class BaseCameraBackend:
+    """Abstract camera backend interface."""
+
+    def start(self):
+        """Open device / start live view."""
+        raise NotImplementedError
+
+    def stop(self):
+        """Release resources."""
+        raise NotImplementedError
+
+    def get_frame(self):
+        """Return a preview frame as a BGR numpy array, or None on failure."""
+        raise NotImplementedError
+
+    def capture_fullres(self):
+        """
+        Capture a full-resolution frame as BGR numpy array.
+        For webcams this can be the same as get_frame().
+        """
+        raise NotImplementedError
+
+    def get_display_name(self) -> str:
+        """Human-readable name for UI."""
+        return "Camera"
+
+    def get_id(self):
+        """Identifier for device selection (index, serial, etc.)."""
+        return None
+
+    @classmethod
+    def is_available(cls) -> bool:
+        """Used for SDK-based backends to indicate whether they can be used."""
+        return True
+
+
+class WebcamBackend(BaseCameraBackend):
+    def __init__(self, index: int):
+        self.index = index
+        self.cap = None
+        self.width = None
+        self.height = None
+
+    def start(self):
+        cap = cv2.VideoCapture(self.index)
+        # Request 1080p; driver may adjust
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+
+        if not cap.isOpened():
+            cap.release()
+            raise RuntimeError(f"Could not open webcam index {self.index}")
+
+        ret, frame = cap.read()
+        if not ret:
+            cap.release()
+            raise RuntimeError(f"No frames from webcam index {self.index}")
+
+        self.cap = cap
+        self.height, self.width = frame.shape[:2]
+
+    def stop(self):
+        if self.cap is not None:
+            try:
+                self.cap.release()
+            except Exception:
+                pass
+        self.cap = None
+
+    def get_frame(self):
+        if self.cap is None:
+            return None
+        ret, frame = self.cap.read()
+        if not ret:
+            return None
+        return frame
+
+    def capture_fullres(self):
+        # For a webcam, just grab another frame.
+        return self.get_frame()
+
+    def get_display_name(self) -> str:
+        return f"Webcam {self.index}"
+
+    def get_id(self):
+        return self.index
+
+
+class SonyA6300Backend(BaseCameraBackend):
+    SDK_ENABLED = True  # once you have RemoteCli.exe path set correctly
+
+    def __init__(self, exe_path: str, download_dir: str):
+        self.exe_path = exe_path
+        self.download_dir = Path(download_dir)
+        self.cli = None   # SonyRemoteCLI
+        self.last_preview = None  # e.g. last captured frame as preview
+
+    @classmethod
+    def is_available(cls) -> bool:
+        return cls.SDK_ENABLED
+
+    def start(self):
+        from sony_cli import SonyRemoteCLI
+        self.cli = SonyRemoteCLI(
+            exe_path=self.exe_path,
+            download_dir=str(self.download_dir)
+        )
+        self.cli.start()
+        # For now, no live-view from Sony CLI; you can still use
+        # the last captured frame as "preview" if you want.
+
+    def stop(self):
+        if self.cli:
+            self.cli.stop()
+        self.cli = None
+
+    def get_frame(self):
+        # For now, just show last captured frame (if any).
+        # Later, you could add live-view if the CLI/SDK supports it.
+        return self.last_preview
+
+    def capture_fullres(self):
+        if not self.cli:
+            return None
+        from sony_cli import SonyCLIError
+        try:
+            img_path = self.cli.take_picture_and_download()
+        except SonyCLIError as e:
+            print("Sony capture error:", e)
+            return None
+        img = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+        if img is not None:
+            self.last_preview = img.copy()
+        return img
+
+    def get_display_name(self) -> str:
+        return "Sony A6300 (SDK CLI)"
+
+    def get_id(self):
+        return "sony_a6300_sdk_cli"
+
+
 class Project:
     def __init__(self, path):
         self.path = Path(path)
@@ -75,17 +217,21 @@ class Project:
             n = int(last.split("_")[1])
         except Exception:
             n = len(files)
-        return self.path / f"frame_{n+1:04d}.png"
+        return self.path / f"frame_{n + 1:04d}.png"
 
     def list_frames(self):
         return sorted(self.path.glob("frame_*.png"))
 
+
 class FiftySnapSlider(QtWidgets.QSlider):
     """A slider that snaps to 50% when double-clicked."""
+
     def mouseDoubleClickEvent(self, event):
         super().mouseDoubleClickEvent(event)
         middle = int((self.maximum() - self.minimum()) * 0.5 + self.minimum())
         self.setValue(middle)
+
+
 class StopMotionApp(QtWidgets.QWidget):
     def __init__(self):
         super().__init__()
@@ -93,14 +239,14 @@ class StopMotionApp(QtWidgets.QWidget):
         self.setMinimumSize(1000, 700)
 
         # State
-        self.capture = None
-        self.device_index = None
+        self.camera_backend = None
+        self.current_device_info = None  # e.g. {"type": "webcam", "index": 0}
         self.live_timer = QtCore.QTimer()
         self.live_timer.timeout.connect(self.grab_frame)
         self.play_timer = QtCore.QTimer()
         self.play_timer.timeout.connect(self.play_next_frame)
 
-        self.previous_captured = None       # last captured frame for onion-skin
+        self.previous_captured = None  # last captured frame for onion-skin
         self.overlay_enabled = True
         self.overlay_alpha = 0.5
 
@@ -111,7 +257,7 @@ class StopMotionApp(QtWidgets.QWidget):
         self.projects_index = self._load_projects_index()
 
         self.selected_frame_index = -1
-        self.mode_live_preview = True       # True => live view; False => playback
+        self.mode_live_preview = True  # True => live view; False => playback
         self.is_playing = False
         self.manual_frame_selection = True  # distinguish user vs programmatic selection
 
@@ -291,59 +437,85 @@ class StopMotionApp(QtWidgets.QWidget):
 
     # ---------------- Camera ----------------
 
+    def _set_camera_from_info(self, info: dict):
+        # Stop old backend
+        if self.camera_backend is not None:
+            try:
+                self.camera_backend.stop()
+            except Exception:
+                pass
+            self.camera_backend = None
+
+        cam_type = info.get("type")
+        try:
+            if cam_type == "webcam":
+                backend = WebcamBackend(info["index"])
+            elif cam_type == "sony_a6300":
+                backend = SonyA6300Backend(
+                    exe_path=info["exe_path"],
+                    download_dir=info["download_dir"])
+            else:
+                raise RuntimeError(f"Unknown camera type: {cam_type}")
+
+            backend.start()
+            self.camera_backend = backend
+
+            self.status_label.setText(f"Opened {backend.get_display_name()}")
+            if self.mode_live_preview:
+                self.live_timer.start(30)
+
+        except Exception as e:
+            self.status_label.setText(f"Failed to open device: {e}")
+            self.camera_backend = None
+
     def refresh_camera_list(self):
         self.cam_combo.blockSignals(True)
         self.cam_combo.clear()
+        self.current_device_info = None
+
+        devices = []
+
+        # 1) Webcams (OpenCV indices)
         indices = list_camera_indices(8)
-        if not indices:
-            self.cam_combo.addItem("No camera devices found")
-            self.device_index = None
-            self._close_capture()
-            self.cam_combo.blockSignals(False)
-            return
         for i in indices:
-            self.cam_combo.addItem(f"Device {i}", i)
+            devices.append({"type": "webcam", "index": i, "name": f"Webcam {i}"})
+
+        # 2) Sony SDK backend (only if available/enabled)
+        if SonyA6300Backend.is_available():
+            devices.append({
+                "type": "sony_a6300",
+                "index": None,
+                "name": "Sony A6300 (SDK CLI)",
+                "exe_path": r"SonySDK\build\Debug\RemoteCli.exe",
+                "download_dir": r"SonySDK\photos"
+            })
+
+        if not devices:
+            self.cam_combo.addItem("No camera devices found")
+            self.cam_combo.blockSignals(False)
+            # Stop any existing backend
+            if self.camera_backend:
+                self.camera_backend.stop()
+                self.camera_backend = None
+            return
+
+        # Populate combo box with devices and store their descriptors as userData
+        for dev in devices:
+            self.cam_combo.addItem(dev["name"], dev)
+
         self.cam_combo.blockSignals(False)
-        if self.device_index is None and indices:
-            self.set_camera(indices[0])
+
+        # Auto-select first device
+        self.current_device_info = devices[0]
+        self._set_camera_from_info(devices[0])
+        self.cam_combo.setCurrentIndex(0)
 
     def change_camera_from_combo(self, idx):
         data = self.cam_combo.itemData(idx)
-        if data is not None:
-            self.set_camera(int(data))
-
-    def set_camera(self, index):
-        if self.device_index == index:
+        if not data:
             return
-        self._close_capture()
-        cap = cv2.VideoCapture(index)
-        # Ask for 1080p (driver may adjust if unsupported)
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
-        if not cap.isOpened():
-            self.status_label.setText(f"Failed to open device {index}")
-            return
-        ret, frame = cap.read()
-        if not ret:
-            cap.release()
-            self.status_label.setText(f"No frames from device {index}")
-            return
-        self.capture = cap
-        self.device_index = index
-        h = int(self.capture.get(cv2.CAP_PROP_FRAME_HEIGHT) or frame.shape[0])
-        w = int(self.capture.get(cv2.CAP_PROP_FRAME_WIDTH) or frame.shape[1])
-        self.status_label.setText(f"Opened device {index} — {w}x{h}")
-        if self.mode_live_preview:
-            self.live_timer.start(30)
-
-    def _close_capture(self):
-        if self.capture:
-            try:
-                self.capture.release()
-            except Exception:
-                pass
-        self.capture = None
-        self.device_index = None
+        self.current_device_info = data
+        self._set_camera_from_info(data)
 
     # ---------------- Overlay ----------------
 
@@ -622,16 +794,16 @@ class StopMotionApp(QtWidgets.QWidget):
         if not self.mode_live_preview:
             self.status_label.setText("Cannot capture in playback mode")
             return
-        if not self.capture:
+        if not self.camera_backend:
             self.status_label.setText("No camera opened")
             return
         if not self.project:
             self.status_label.setText("No project selected")
             return
 
-        ret, frame = self.capture.read()
-        if not ret:
-            self.status_label.setText("Failed to read from camera")
+        frame = self.camera_backend.capture_fullres()
+        if frame is None:
+            self.status_label.setText("Failed to capture frame")
             return
 
         out_path = self.project.next_frame_filename()
@@ -639,20 +811,20 @@ class StopMotionApp(QtWidgets.QWidget):
             self.status_label.setText("Failed to save frame")
             return
 
-        # Update onion-skin source to this newly captured frame
+        # Update onion-skin source
         self.previous_captured = frame.copy()
 
-        # Refresh list; selection will go to Live Preview
+        # Refresh list, go back to Live Preview row
         self._refresh_frames_list()
         self.status_label.setText(f"Saved {out_path.name} ({frame.shape[1]}x{frame.shape[0]})")
 
     # ---------------- Live Preview / Playback Drawing ----------------
 
     def grab_frame(self):
-        if not self.capture or not self.mode_live_preview:
+        if not self.camera_backend or not self.mode_live_preview:
             return
-        ret, frame = self.capture.read()
-        if not ret:
+        frame = self.camera_backend.get_frame()
+        if frame is None:
             return
         display_frame = frame.copy()
         if self.overlay_enabled and self.previous_captured is not None:
@@ -834,7 +1006,11 @@ class StopMotionApp(QtWidgets.QWidget):
     # ---------------- Qt Lifecycle ----------------
 
     def closeEvent(self, e):
-        self._close_capture()
+        if self.camera_backend:
+            try:
+                self.camera_backend.stop()
+            except Exception:
+                pass
         self.play_timer.stop()
         self.live_timer.stop()
         e.accept()
